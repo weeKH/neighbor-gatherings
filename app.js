@@ -97,7 +97,38 @@ function makeLocalApi() {
   };
 }
 
-const api = useSb ? makeSupabaseApi() : makeLocalApi();
+/* ---------------- Backend: self-hosted server (server.js, SQLite on your PC) ---------------- */
+function makeRestApi() {
+  const base = (cfg.API_URL || "").replace(/\/$/, "");
+  const tok = () => localStorage.getItem("ng_token");
+  const call = async (method, p, body) => {
+    const r = await fetch(base + "/api" + p, {
+      method,
+      headers: { "Content-Type": "application/json", ...(tok() ? { Authorization: "Bearer " + tok() } : {}) },
+      body: body ? JSON.stringify(body) : undefined
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || "Request failed.");
+    return j;
+  };
+  const withNum = (e) => ({ ...e, responses: +e.responses, guests: +e.guests });
+  return {
+    async user() { if (!tok()) return null; try { return (await call("GET", "/me")).user; } catch { localStorage.removeItem("ng_token"); return null; } },
+    async signUp(name, email, password) { const r = await call("POST", "/signup", { name, email, password }); localStorage.setItem("ng_token", r.token); return { needsConfirm: false }; },
+    async signIn(email, password) { const r = await call("POST", "/login", { email, password }); localStorage.setItem("ng_token", r.token); },
+    async signOut() { try { await call("POST", "/logout"); } catch {} localStorage.removeItem("ng_token"); },
+    createEvent: (ev) => call("POST", "/events", ev),
+    async myEvents() { return (await call("GET", "/events/mine")).map(withNum); },
+    getEvent: (id) => call("GET", "/events/" + id),
+    rsvps: (id) => call("GET", "/events/" + id + "/rsvps"),
+    addRsvp: (r) => call("POST", "/events/" + r.event_id + "/rsvps", r),
+    deleteEvent: (id) => call("DELETE", "/events/" + id),
+    deleteRsvp: (id) => call("DELETE", "/rsvps/" + id)
+  };
+}
+
+const useRest = cfg.BACKEND === "rest" || !!cfg.API_URL;
+const api = useRest ? makeRestApi() : useSb ? makeSupabaseApi() : makeLocalApi();
 let me = null;
 
 /* ---------------- UI helpers ---------------- */
@@ -111,8 +142,8 @@ function renderChrome() {
     : `<a class="btn ghost sm" href="#/login">Log in</a><a class="btn sm" href="#/signup">Sign up</a>`;
   const lo = $("#logout");
   if (lo) lo.onclick = async () => { await api.signOut(); me = null; go("#/"); };
-  $("#banner").innerHTML = useSb ? "" : `<div class="demo">Demo mode: data is saved only in this browser. Connect Supabase in <code>config.js</code> to share with real neighbors.</div>`;
-  $("#modeLabel").textContent = useSb ? "Powered by Supabase" : "Local demo mode";
+  $("#banner").innerHTML = (useSb || useRest) ? "" : `<div class="demo">Demo mode: data is saved only in this browser. Connect Supabase in <code>config.js</code> to share with real neighbors.</div>`;
+  $("#modeLabel").textContent = useRest ? "Self-hosted" : useSb ? "Powered by Supabase" : "Local demo mode";
 }
 
 const showErr = (msg) => { const b = $("#msg"); if (b) b.innerHTML = `<div class="err" role="alert">${esc(msg)}</div>`; };
