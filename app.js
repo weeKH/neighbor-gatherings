@@ -122,6 +122,7 @@ function makeRestApi() {
     getEvent: (id) => call("GET", "/events/" + id),
     rsvps: (id) => call("GET", "/events/" + id + "/rsvps"),
     addRsvp: (r) => call("POST", "/events/" + r.event_id + "/rsvps", r),
+    features: () => call("GET", "/features"),
     remind: (id) => call("POST", "/events/" + id + "/remind"),
     deleteEvent: (id) => call("DELETE", "/events/" + id),
     deleteRsvp: (id) => call("DELETE", "/rsvps/" + id)
@@ -148,6 +149,49 @@ function renderChrome() {
 }
 
 const showErr = (msg) => { const b = $("#msg"); if (b) b.innerHTML = `<div class="err" role="alert">${esc(msg)}</div>`; };
+
+/* ---------------- Calendar + WhatsApp reminders ---------------- */
+const pad2 = (n) => String(n).padStart(2, "0");
+const icsStamp = (d) => d.getUTCFullYear() + pad2(d.getUTCMonth() + 1) + pad2(d.getUTCDate()) + "T" + pad2(d.getUTCHours()) + pad2(d.getUTCMinutes()) + "00Z";
+const icsText = (t) => String(t || "").replace(/\\/g, "\\\\").replace(/;/g, "\\;").replace(/,/g, "\\,").replace(/\r?\n/g, "\\n");
+function buildIcs(ev, url) {
+  const start = new Date(ev.starts_at), end = new Date(start.getTime() + 2 * 36e5);
+  const morning = new Date(start); morning.setHours(9, 0, 0, 0);
+  const alarm = (mins, text) => ["BEGIN:VALARM", "ACTION:DISPLAY", "DESCRIPTION:" + icsText(text), "TRIGGER:-PT" + mins + "M", "END:VALARM"];
+  const alarms = [...alarm(120, ev.title + " starts in 2 hours")];
+  const mins = Math.round((start - morning) / 6e4);
+  if (mins > 180) alarms.push(...alarm(mins, ev.title + " is today"));
+  return [
+    "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Neighbor Gatherings//EN", "CALSCALE:GREGORIAN", "BEGIN:VEVENT",
+    "UID:" + ev.id + "@neighbor-gatherings", "DTSTAMP:" + icsStamp(new Date()), "DTSTART:" + icsStamp(start), "DTEND:" + icsStamp(end),
+    "SUMMARY:" + icsText(ev.title), "LOCATION:" + icsText(ev.location),
+    "DESCRIPTION:" + icsText((ev.description ? ev.description + "\n\n" : "") + "Event page: " + url),
+    "URL:" + url, ...alarms, "END:VEVENT", "END:VCALENDAR"
+  ].join("\r\n");
+}
+function downloadIcs(ev) {
+  const blob = new Blob([buildIcs(ev, eventUrl(ev.id))], { type: "text/calendar;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = (ev.title.replace(/[^\w]+/g, "-").replace(/^-|-$/g, "") || "event") + ".ics";
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+function gcalUrl(ev) {
+  const st = new Date(ev.starts_at), en = new Date(st.getTime() + 2 * 36e5);
+  const f = (d) => icsStamp(d);
+  return "https://calendar.google.com/calendar/render?action=TEMPLATE&text=" + encodeURIComponent(ev.title) + "&dates=" + f(st) + "/" + f(en) +
+    "&location=" + encodeURIComponent(ev.location) + "&details=" + encodeURIComponent((ev.description ? ev.description + "\n\n" : "") + "Event page: " + eventUrl(ev.id));
+}
+const calButtons = () => '<div class="row" style="justify-content:center;margin-top:14px"><button id="ics">📅 Add to calendar (with reminder)</button><a class="btn ghost" id="gcal" target="_blank" rel="noopener">Google Calendar</a></div>';
+function wireCal(ev) { $("#ics").onclick = () => downloadIcs(ev); $("#gcal").href = gcalUrl(ev); }
+function reminderText(ev, total) {
+  const st = new Date(ev.starts_at), sameDay = st.toDateString() === new Date().toDateString();
+  const time = st.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  const day = sameDay ? "today" : "on " + st.toLocaleDateString([], { weekday: "long", day: "numeric", month: "long" });
+  return "🏘️ Reminder: " + ev.title + " is " + day + " at " + time + "!\n📍 " + ev.location +
+    (total ? "\n👥 " + total + " guests counted so far" : "") + "\n\nDetails and RSVP: " + eventUrl(ev.id);
+}
 
 /* ---------------- Pages ---------------- */
 function pageHome() {
@@ -246,6 +290,7 @@ async function pageManage(id) {
   const rs = await api.rsvps(id);
   const total = rs.reduce((a, r) => a + r.guests, 0);
   const url = eventUrl(id);
+  const feat = api.features ? await api.features().catch(() => ({})) : {};
   app.innerHTML = `
   <p class="noprint"><a href="#/dashboard">← My events</a></p>
   <div class="card"><h1>${esc(ev.title)}</h1><div class="muted">${esc(fmtDate(ev.starts_at))} · ${esc(ev.location)}</div>
@@ -260,7 +305,7 @@ async function pageManage(id) {
   ${rs.length ? `<table><thead><tr><th>Name</th><th>Guests</th><th>Contact</th><th class="noprint"></th></tr></thead><tbody>
     ${rs.map((r) => `<tr><td>${esc(r.name)}${r.note ? `<br><span class="muted">${esc(r.note)}</span>` : ""}</td><td><b>${r.guests}</b></td><td>${esc([r.contact, r.email].filter(Boolean).join(" · ") || "—")}</td><td class="noprint"><button class="btn danger sm" data-del="${r.id}">Remove</button></td></tr>`).join("")}
   </tbody></table>` : `<p class="muted">No replies yet. Share the QR code!</p>`}</div>
-  <div class="noprint">${api.remind ? `<div class="card"><b>Email reminders</b><p class="muted" style="margin:.3em 0 .8em">Reminders go out automatically on the event day to you and every neighbor who left an email. You can also send them now.</p><button class="ghost" id="remind">Send reminders now</button><div id="rmsg"></div></div>` : ""}<button class="btn danger" id="delev">Delete this event</button></div>`;
+  <div class="noprint"><div class="card"><b>Remind your neighbors</b><p class="muted" style="margin:.3em 0 .8em">Send a ready-made reminder to your neighbors' group chat, and add the event to your own calendar with alerts.</p><div class="row"><a class="btn" id="wa" target="_blank" rel="noopener">Send on WhatsApp</a><button class="ghost" id="cpmsg">Copy message</button><button class="ghost" id="myics">📅 Add to my calendar</button></div><div id="rm2"></div></div>${feat.email ? `<div class="card"><b>Email reminders</b><p class="muted" style="margin:.3em 0 .8em">Reminders go out automatically on the event day to you and every neighbor who left an email. You can also send them now.</p><button class="ghost" id="remind">Send reminders now</button><div id="rmsg"></div></div>` : ""}<button class="btn danger" id="delev">Delete this event</button></div>`;
   new QRCode($("#qr"), { text: url, width: 220, height: 220, correctLevel: QRCode.CorrectLevel.M });
   $("#copy").onclick = async () => { try { await navigator.clipboard.writeText(url); $("#msg").innerHTML = `<div class="okmsg">Link copied!</div>`; } catch { $("#msg").innerHTML = `<div class="err">Couldn't copy; select the link above.</div>`; } };
   $("#dl").onclick = () => {
@@ -268,6 +313,10 @@ async function pageManage(id) {
     a.href = c ? c.toDataURL("image/png") : $("#qr img").src; a.download = "event-qr.png"; a.click();
   };
   $("#pr").onclick = () => window.print();
+  const msgText = reminderText(ev, total);
+  $("#wa").href = "https://wa.me/?text=" + encodeURIComponent(msgText);
+  $("#cpmsg").onclick = async () => { try { await navigator.clipboard.writeText(msgText); $("#rm2").innerHTML = '<div class="okmsg">Message copied. Paste it into your group chat.</div>'; } catch { $("#rm2").innerHTML = '<div class="err">Couldn\'t copy automatically.</div>'; } };
+  $("#myics").onclick = () => downloadIcs(ev);
   if ($("#remind")) $("#remind").onclick = async (e) => {
     e.target.disabled = true;
     try { const r = await api.remind(id); $("#rmsg").innerHTML = `<div class="okmsg">${r.sent ? "Sent " + r.sent + " reminder" + (r.sent === 1 ? "" : "s") + "." : "Everyone has already been reminded."}</div>`; }
@@ -309,12 +358,14 @@ async function pagePublic(id) {
     if (!name) return showErr("Please tell us your name.");
     if (!(guests >= 1 && guests <= 20)) return showErr("Number of guests must be between 1 and 20.");
     const email = $("#email").value.trim();
-    if (email && !/^S+@S+.S+$/.test(email)) return showErr("That email doesn't look right. Fix it or leave it blank.");
+    if (email && !/^\S+@\S+\.\S+$/.test(email)) return showErr("That email doesn't look right. Fix it or leave it blank.");
     e.submitter.disabled = true;
     try {
       await api.addRsvp({ event_id: id, name, guests, contact: $("#contact").value.trim(), email, note: $("#note").value.trim() });
       $("#box").innerHTML = `<div class="big">🎉</div><h1 style="text-align:center">You're in, ${esc(name)}!</h1>
-        <p style="text-align:center" class="muted">We've counted ${guests} ${guests === 1 ? "person" : "people"} for <b>${esc(ev.title)}</b>. See you there!${email ? " We'll email you a reminder on the day." : ""}</p>`;
+        <p style="text-align:center" class="muted">We've counted ${guests} ${guests === 1 ? "person" : "people"} for <b>${esc(ev.title)}</b>. See you there!${email ? " We'll email you a reminder on the day." : ""}</p>` + calButtons() +
+        `<p class="muted" style="text-align:center;font-size:.9rem">Add it to your calendar and your phone will remind you on the day.</p>`;
+      wireCal(ev);
     } catch (er) { showErr(er.message); e.submitter.disabled = false; }
   };
 }

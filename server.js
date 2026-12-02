@@ -139,7 +139,8 @@ const routes = [
     if (!ok) throw new HttpError(401, "Invalid email or password.");
     return { token: newSession(u.id), user: { id: u.id, name: u.name, email: u.email } };
   }],
-  ["GET", /^\/api\/me$/, (req) => ({ user: authed(req).user })],
+  ["GET", /^\/api\/features$/, () => ({ email: mailOn })],
+  ["GET", /^\/api\/me$/,(req) => ({ user: authed(req).user })],
   ["POST", /^\/api\/logout$/, (req) => { const { token } = authed(req); run("DELETE FROM sessions WHERE token=?", token); return {}; }],
   ["POST", /^\/api\/events$/, (req, b) => {
     const { user } = authed(req);
