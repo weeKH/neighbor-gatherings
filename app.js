@@ -1,0 +1,301 @@
+(() => {
+const cfg = window.APP_CONFIG || {};
+const useSb = !!(cfg.SUPABASE_URL && cfg.SUPABASE_ANON_KEY && window.supabase);
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const fmtDate = (iso) => new Date(iso).toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+const uid = () => (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2));
+
+/* ---------------- Backend: Supabase ---------------- */
+function makeSupabaseApi() {
+  const sb = window.supabase.createClient(cfg.SUPABASE_URL, cfg.SUPABASE_ANON_KEY);
+  const fail = (e) => { if (e) throw new Error(e.message || String(e)); };
+  return {
+    async user() {
+      const { data } = await sb.auth.getSession();
+      const u = data.session?.user;
+      return u ? { id: u.id, email: u.email, name: u.user_metadata?.name || u.email } : null;
+    },
+    async signUp(name, email, password) {
+      const { data, error } = await sb.auth.signUp({ email, password, options: { data: { name } } });
+      fail(error);
+      return { needsConfirm: !data.session };
+    },
+    async signIn(email, password) {
+      const { error } = await sb.auth.signInWithPassword({ email, password });
+      fail(error);
+    },
+    async signOut() { await sb.auth.signOut(); },
+    async createEvent(ev) {
+      const u = await this.user();
+      const { data, error } = await sb.from("events").insert({ ...ev, owner: u.id, host_name: u.name }).select().single();
+      fail(error);
+      return data;
+    },
+    async myEvents() {
+      const u = await this.user();
+      const { data, error } = await sb.from("events").select("*, rsvps(guests)").eq("owner", u.id).order("starts_at");
+      fail(error);
+      return data.map((e) => ({ ...e, responses: e.rsvps.length, guests: e.rsvps.reduce((a, r) => a + r.guests, 0) }));
+    },
+    async getEvent(id) {
+      const { data, error } = await sb.from("events").select("*").eq("id", id).maybeSingle();
+      fail(error);
+      return data;
+    },
+    async rsvps(eventId) {
+      const { data, error } = await sb.from("rsvps").select("*").eq("event_id", eventId).order("created_at");
+      fail(error);
+      return data;
+    },
+    async addRsvp(r) {
+      const { error } = await sb.from("rsvps").insert(r); // anon can insert, not read
+      fail(error);
+    },
+    async deleteEvent(id) { const { error } = await sb.from("events").delete().eq("id", id); fail(error); },
+    async deleteRsvp(id) { const { error } = await sb.from("rsvps").delete().eq("id", id); fail(error); }
+  };
+}
+
+/* ---------------- Backend: local demo (this browser only) ---------------- */
+function makeLocalApi() {
+  const load = (k, d) => { try { return JSON.parse(localStorage.getItem("ng_" + k)) ?? d; } catch { return d; } };
+  const save = (k, v) => localStorage.setItem("ng_" + k, JSON.stringify(v));
+  return {
+    async user() { return load("session", null); },
+    async signUp(name, email, password) {
+      const users = load("users", []);
+      if (users.some((u) => u.email === email.toLowerCase())) throw new Error("That email is already registered.");
+      const u = { id: uid(), email: email.toLowerCase(), name, password };
+      users.push(u); save("users", users);
+      save("session", { id: u.id, email: u.email, name: u.name });
+      return { needsConfirm: false };
+    },
+    async signIn(email, password) {
+      const u = load("users", []).find((x) => x.email === email.toLowerCase() && x.password === password);
+      if (!u) throw new Error("Invalid email or password.");
+      save("session", { id: u.id, email: u.email, name: u.name });
+    },
+    async signOut() { localStorage.removeItem("ng_session"); },
+    async createEvent(ev) {
+      const u = await this.user();
+      const e = { ...ev, id: uid(), owner: u.id, host_name: u.name, created_at: new Date().toISOString() };
+      save("events", [...load("events", []), e]);
+      return e;
+    },
+    async myEvents() {
+      const u = await this.user();
+      const rs = load("rsvps", []);
+      return load("events", []).filter((e) => e.owner === u.id).sort((a, b) => a.starts_at.localeCompare(b.starts_at))
+        .map((e) => { const r = rs.filter((x) => x.event_id === e.id); return { ...e, responses: r.length, guests: r.reduce((a, x) => a + x.guests, 0) }; });
+    },
+    async getEvent(id) { return load("events", []).find((e) => e.id === id) || null; },
+    async rsvps(id) { return load("rsvps", []).filter((r) => r.event_id === id); },
+    async addRsvp(r) { save("rsvps", [...load("rsvps", []), { ...r, id: uid(), created_at: new Date().toISOString() }]); },
+    async deleteEvent(id) { save("events", load("events", []).filter((e) => e.id !== id)); save("rsvps", load("rsvps", []).filter((r) => r.event_id !== id)); },
+    async deleteRsvp(id) { save("rsvps", load("rsvps", []).filter((r) => r.id !== id)); }
+  };
+}
+
+const api = useSb ? makeSupabaseApi() : makeLocalApi();
+let me = null;
+
+/* ---------------- UI helpers ---------------- */
+const app = $("#app");
+const eventUrl = (id) => location.origin + location.pathname + "#/e/" + id;
+const go = (h) => { location.hash = h; };
+
+function renderChrome() {
+  $("#nav").innerHTML = me
+    ? `<span class="who">Hi, ${esc(me.name)}</span><a class="btn ghost sm" href="#/dashboard">My events</a><button class="ghost sm" id="logout">Log out</button>`
+    : `<a class="btn ghost sm" href="#/login">Log in</a><a class="btn sm" href="#/signup">Sign up</a>`;
+  const lo = $("#logout");
+  if (lo) lo.onclick = async () => { await api.signOut(); me = null; go("#/"); };
+  $("#banner").innerHTML = useSb ? "" : `<div class="demo">Demo mode: data is saved only in this browser. Connect Supabase in <code>config.js</code> to share with real neighbors.</div>`;
+  $("#modeLabel").textContent = useSb ? "Powered by Supabase" : "Local demo mode";
+}
+
+const showErr = (msg) => { const b = $("#msg"); if (b) b.innerHTML = `<div class="err" role="alert">${esc(msg)}</div>`; };
+
+/* ---------------- Pages ---------------- */
+function pageHome() {
+  app.innerHTML = `
+  <section class="hero">
+    <h1>Bring the neighborhood together</h1>
+    <p>Post a block party, potluck or meeting. Share a QR code on a flyer or group chat, and neighbors tell you how many are coming.</p>
+    <div class="row" style="justify-content:center">
+      <a class="btn" href="#/signup">Create a free account</a>
+      <a class="btn ghost" href="#/login">I already have one</a>
+    </div>
+    <div class="steps">
+      <div class="card"><b>1. Post an event</b><br><span class="muted">Title, date, place, details.</span></div>
+      <div class="card"><b>2. Share the QR</b><br><span class="muted">Print it or send the link.</span></div>
+      <div class="card"><b>3. Count guests</b><br><span class="muted">Every neighbor says how many are coming.</span></div>
+    </div>
+  </section>`;
+}
+
+function authForm(kind) {
+  const signup = kind === "signup";
+  app.innerHTML = `
+  <div class="card">
+    <h1>${signup ? "Create your account" : "Welcome back"}</h1>
+    <form id="f" novalidate>
+      ${signup ? `<label for="name">Your name</label><input id="name" autocomplete="name" required placeholder="e.g. Maria Santos">` : ""}
+      <label for="email">Email</label><input id="email" type="email" autocomplete="email" required placeholder="you@example.com">
+      <label for="pw">Password ${signup ? '<span class="muted">(at least 6 characters)</span>' : ""}</label>
+      <input id="pw" type="password" autocomplete="${signup ? "new-password" : "current-password"}" required minlength="6">
+      <div id="msg"></div>
+      <div class="row" style="margin-top:16px"><button type="submit">${signup ? "Sign up" : "Log in"}</button>
+      <a href="#/${signup ? "login" : "signup"}">${signup ? "Have an account? Log in" : "New here? Sign up"}</a></div>
+    </form>
+  </div>`;
+  $("#f").onsubmit = async (e) => {
+    e.preventDefault();
+    const name = signup ? $("#name").value.trim() : "";
+    const email = $("#email").value.trim(), pw = $("#pw").value;
+    if (signup && !name) return showErr("Please enter your name.");
+    if (!/^\S+@\S+\.\S+$/.test(email)) return showErr("Please enter a valid email.");
+    if (pw.length < 6) return showErr("Password must be at least 6 characters.");
+    const btn = e.submitter; btn.disabled = true;
+    try {
+      if (signup) {
+        const r = await api.signUp(name, email, pw);
+        if (r.needsConfirm) { $("#msg").innerHTML = `<div class="okmsg">Almost done! Check your email and click the confirmation link, then log in.</div>`; btn.disabled = false; return; }
+      } else await api.signIn(email, pw);
+      me = await api.user(); renderChrome(); go("#/dashboard");
+    } catch (er) { showErr(er.message); btn.disabled = false; }
+  };
+}
+
+async function pageDashboard() {
+  if (!me) return go("#/login");
+  app.innerHTML = `<p class="muted">Loading…</p>`;
+  const evs = await api.myEvents();
+  app.innerHTML = `
+  <div class="row sb"><h1>My events</h1><a class="btn" href="#/new">+ New event</a></div>
+  ${evs.length ? evs.map((e) => `
+    <a class="card ev" href="#/manage/${e.id}" style="text-decoration:none;color:inherit;display:flex">
+      <div><h3>${esc(e.title)}</h3><span class="muted">${esc(fmtDate(e.starts_at))} · ${esc(e.location)}</span></div>
+      <span class="pill">${e.guests} guest${e.guests === 1 ? "" : "s"} · ${e.responses} RSVP${e.responses === 1 ? "" : "s"}</span>
+    </a>`).join("") : `<div class="card hero"><p>No events yet. Post your first one!</p><a class="btn" href="#/new">Create an event</a></div>`}`;
+}
+
+function pageNew() {
+  if (!me) return go("#/login");
+  const d = new Date(Date.now() + 7 * 864e5); d.setHours(17, 0, 0, 0);
+  const local = new Date(d - d.getTimezoneOffset() * 6e4).toISOString().slice(0, 16);
+  app.innerHTML = `
+  <div class="card"><h1>Post a new event</h1>
+  <form id="f" novalidate>
+    <label for="title">Event title</label><input id="title" required maxlength="100" placeholder="Block party, potluck, clean-up day…">
+    <label for="when">Date &amp; time</label><input id="when" type="datetime-local" required value="${local}">
+    <label for="where">Where</label><input id="where" required maxlength="150" placeholder="Community garden, 12 Maple St…">
+    <label for="desc">Details <span class="muted">(optional)</span></label><textarea id="desc" maxlength="1000" placeholder="What to bring, parking, rain plan…"></textarea>
+    <div id="msg"></div>
+    <div class="row" style="margin-top:16px"><button type="submit">Publish event</button><a href="#/dashboard">Cancel</a></div>
+  </form></div>`;
+  $("#f").onsubmit = async (e) => {
+    e.preventDefault();
+    const title = $("#title").value.trim(), when = $("#when").value, where = $("#where").value.trim();
+    if (!title || !when || !where) return showErr("Please fill in the title, date and place.");
+    e.submitter.disabled = true;
+    try {
+      const ev = await api.createEvent({ title, starts_at: new Date(when).toISOString(), location: where, description: $("#desc").value.trim() });
+      go("#/manage/" + ev.id);
+    } catch (er) { showErr(er.message); e.submitter.disabled = false; }
+  };
+}
+
+async function pageManage(id) {
+  if (!me) return go("#/login");
+  const ev = await api.getEvent(id);
+  if (!ev || ev.owner !== me.id) { app.innerHTML = `<div class="card"><h1>Event not found</h1><a href="#/dashboard">Back to my events</a></div>`; return; }
+  const rs = await api.rsvps(id);
+  const total = rs.reduce((a, r) => a + r.guests, 0);
+  const url = eventUrl(id);
+  app.innerHTML = `
+  <p class="noprint"><a href="#/dashboard">← My events</a></p>
+  <div class="card"><h1>${esc(ev.title)}</h1><div class="muted">${esc(fmtDate(ev.starts_at))} · ${esc(ev.location)}</div>
+    <div class="stats"><div class="stat"><b>${total}</b>guests coming</div><div class="stat"><b>${rs.length}</b>households replied</div></div></div>
+  <div class="card qrbox"><h2 style="margin-top:0">Invite neighbors</h2>
+    <p class="muted">Neighbors scan this code with their phone camera to RSVP.</p>
+    <div id="qr"></div><div class="linkbox" id="lnk">${esc(url)}</div>
+    <div class="row noprint" style="justify-content:center">
+      <button id="copy">Copy link</button><button class="ghost" id="dl">Download QR</button><button class="ghost" id="pr">Print flyer</button>
+    </div><div id="msg"></div></div>
+  <div class="card"><h2 style="margin-top:0">Who's coming</h2>
+  ${rs.length ? `<table><thead><tr><th>Name</th><th>Guests</th><th>Contact</th><th class="noprint"></th></tr></thead><tbody>
+    ${rs.map((r) => `<tr><td>${esc(r.name)}${r.note ? `<br><span class="muted">${esc(r.note)}</span>` : ""}</td><td><b>${r.guests}</b></td><td>${esc(r.contact || "—")}</td><td class="noprint"><button class="btn danger sm" data-del="${r.id}">Remove</button></td></tr>`).join("")}
+  </tbody></table>` : `<p class="muted">No replies yet. Share the QR code!</p>`}</div>
+  <div class="noprint"><button class="btn danger" id="delev">Delete this event</button></div>`;
+  new QRCode($("#qr"), { text: url, width: 220, height: 220, correctLevel: QRCode.CorrectLevel.M });
+  $("#copy").onclick = async () => { try { await navigator.clipboard.writeText(url); $("#msg").innerHTML = `<div class="okmsg">Link copied!</div>`; } catch { $("#msg").innerHTML = `<div class="err">Couldn't copy; select the link above.</div>`; } };
+  $("#dl").onclick = () => {
+    const c = $("#qr canvas"); const a = document.createElement("a");
+    a.href = c ? c.toDataURL("image/png") : $("#qr img").src; a.download = "event-qr.png"; a.click();
+  };
+  $("#pr").onclick = () => window.print();
+  document.querySelectorAll("[data-del]").forEach((b) => (b.onclick = async () => { if (confirm("Remove this reply?")) { await api.deleteRsvp(b.dataset.del); pageManage(id); } }));
+  $("#delev").onclick = async () => { if (confirm("Delete this event and all replies?")) { await api.deleteEvent(id); go("#/dashboard"); } };
+}
+
+async function pagePublic(id) {
+  app.innerHTML = `<p class="muted">Loading…</p>`;
+  const ev = await api.getEvent(id);
+  if (!ev) { app.innerHTML = `<div class="card"><h1>Event not found</h1><p class="muted">The link may be wrong or the event was removed.</p></div>`; return; }
+  app.innerHTML = `
+  <div class="card"><div class="muted">${esc(ev.host_name || "A neighbor")} invites you to</div>
+    <h1>${esc(ev.title)}</h1>
+    <p>📅 <b>${esc(fmtDate(ev.starts_at))}</b><br>📍 <b>${esc(ev.location)}</b></p>
+    ${ev.description ? `<p>${esc(ev.description).replace(/\n/g, "<br>")}</p>` : ""}</div>
+  <div class="card" id="box"><h2 style="margin-top:0">Will you join us?</h2>
+  <form id="f" novalidate>
+    <label for="name">Your name</label><input id="name" required maxlength="80" autocomplete="name">
+    <label for="guests">How many people are coming? <span class="muted">(including you)</span></label>
+    <div class="stepper"><button type="button" class="ghost" id="minus" aria-label="Fewer">−</button>
+    <input id="guests" type="number" min="1" max="20" value="1" inputmode="numeric" required>
+    <button type="button" class="ghost" id="plus" aria-label="More">+</button></div>
+    <label for="contact">Phone or unit number <span class="muted">(optional)</span></label><input id="contact" maxlength="80">
+    <label for="note">Note to host <span class="muted">(optional)</span></label><input id="note" maxlength="200" placeholder="Allergies, what you'll bring…">
+    <div id="msg"></div>
+    <div style="margin-top:16px"><button type="submit">Count us in</button></div>
+  </form></div>`;
+  const g = $("#guests");
+  $("#minus").onclick = () => (g.value = Math.max(1, (+g.value || 1) - 1));
+  $("#plus").onclick = () => (g.value = Math.min(20, (+g.value || 0) + 1));
+  $("#f").onsubmit = async (e) => {
+    e.preventDefault();
+    const name = $("#name").value.trim(), guests = parseInt(g.value, 10);
+    if (!name) return showErr("Please tell us your name.");
+    if (!(guests >= 1 && guests <= 20)) return showErr("Number of guests must be between 1 and 20.");
+    e.submitter.disabled = true;
+    try {
+      await api.addRsvp({ event_id: id, name, guests, contact: $("#contact").value.trim(), note: $("#note").value.trim() });
+      $("#box").innerHTML = `<div class="big">🎉</div><h1 style="text-align:center">You're in, ${esc(name)}!</h1>
+        <p style="text-align:center" class="muted">We've counted ${guests} ${guests === 1 ? "person" : "people"} for <b>${esc(ev.title)}</b>. See you there!</p>`;
+    } catch (er) { showErr(er.message); e.submitter.disabled = false; }
+  };
+}
+
+/* ---------------- Router ---------------- */
+async function route() {
+  const [, page, arg] = location.hash.slice(1).split("/");
+  me = await api.user();
+  renderChrome();
+  window.scrollTo(0, 0);
+  try {
+    if (page === "e" && arg) return await pagePublic(arg);
+    if (page === "signup" || page === "login") return me ? go("#/dashboard") : authForm(page);
+    if (page === "dashboard") return await pageDashboard();
+    if (page === "new") return pageNew();
+    if (page === "manage" && arg) return await pageManage(arg);
+    if (me && !page) return go("#/dashboard");
+    pageHome();
+  } catch (er) {
+    app.innerHTML = `<div class="card"><h1>Something went wrong</h1><div class="err">${esc(er.message)}</div></div>`;
+  }
+}
+window.addEventListener("hashchange", route);
+route();
+})();
