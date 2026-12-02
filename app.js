@@ -106,7 +106,7 @@ function makeRestApi() {
       method,
       headers: { "Content-Type": "application/json", ...(tok() ? { Authorization: "Bearer " + tok() } : {}) },
       body: body ? JSON.stringify(body) : undefined
-    });
+    }).catch(() => { throw new Error("Can't reach the host's computer right now. Please try again later."); });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || "Request failed.");
     return j;
