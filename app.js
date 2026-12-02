@@ -1,12 +1,14 @@
 (() => {
+  if (!window.RULES) {
+    // rules.js failed to load (e.g. a stale cached page): say so instead of leaving a blank page
+    document.querySelector("#app").innerHTML =
+      '<div class="card"><h1>Please refresh</h1><p class="muted">Part of the page did not load. Reload this page to continue.</p></div>';
+    return;
+  }
   const cfg = window.APP_CONFIG || {};
   const useSb = !!(cfg.SUPABASE_URL && cfg.SUPABASE_ANON_KEY && window.supabase);
+  const { LIMITS, TIME, MSG, isEmail, esc, sumGuests } = window.RULES;
   const $ = (s) => document.querySelector(s);
-  const esc = (s) =>
-    String(s ?? "").replace(
-      /[&<>"']/g,
-      (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]
-    );
   const fmtDate = (iso) =>
     new Date(iso).toLocaleString([], {
       weekday: "short",
@@ -59,7 +61,7 @@
         return data.map((e) => ({
           ...e,
           responses: e.rsvps.length,
-          guests: e.rsvps.reduce((a, r) => a + r.guests, 0)
+          guests: sumGuests(e.rsvps)
         }));
       },
       async getEvent(id) {
@@ -103,7 +105,7 @@
       },
       async signUp(name, email, password) {
         const users = load("users", []);
-        if (users.some((u) => u.email === email.toLowerCase())) throw new Error("That email is already registered.");
+        if (users.some((u) => u.email === email.toLowerCase())) throw new Error(MSG.emailTaken);
         const u = { id: uid(), email: email.toLowerCase(), name, password };
         users.push(u);
         save("users", users);
@@ -112,7 +114,7 @@
       },
       async signIn(email, password) {
         const u = load("users", []).find((x) => x.email === email.toLowerCase() && x.password === password);
-        if (!u) throw new Error("Invalid email or password.");
+        if (!u) throw new Error(MSG.badLogin);
         save("session", { id: u.id, email: u.email, name: u.name });
       },
       async signOut() {
@@ -132,7 +134,7 @@
           .sort((a, b) => a.starts_at.localeCompare(b.starts_at))
           .map((e) => {
             const r = rs.filter((x) => x.event_id === e.id);
-            return { ...e, responses: r.length, guests: r.reduce((a, x) => a + x.guests, 0) };
+            return { ...e, responses: r.length, guests: sumGuests(r) };
           });
       },
       async getEvent(id) {
@@ -250,10 +252,14 @@
     $("#modeLabel").textContent = useRest ? "Self-hosted" : useSb ? "Powered by Supabase" : "Local demo mode";
   }
 
-  const showErr = (msg) => {
-    const b = $("#msg");
-    if (b) b.innerHTML = `<div class="err" role="alert">${esc(msg)}</div>`;
-  };
+  // Shows a status message in the container `sel`. The text is always escaped.
+  function flash(sel, kind, text) {
+    const el = $(sel);
+    if (!el) return;
+    el.innerHTML =
+      kind === "ok" ? `<div class="okmsg">${esc(text)}</div>` : `<div class="err" role="alert">${esc(text)}</div>`;
+  }
+  const showErr = (msg) => flash("#msg", "err", msg);
 
   /* ---------------- Calendar + WhatsApp reminders ---------------- */
   const pad2 = (n) => String(n).padStart(2, "0");
@@ -273,7 +279,7 @@
       .replace(/\r?\n/g, "\\n");
   function buildIcs(ev, url) {
     const start = new Date(ev.starts_at),
-      end = new Date(start.getTime() + 2 * 36e5);
+      end = new Date(start.getTime() + TIME.eventDurationHours * TIME.HOUR_MS);
     const morning = new Date(start);
     morning.setHours(9, 0, 0, 0);
     const alarm = (mins, text) => [
@@ -283,8 +289,8 @@
       "TRIGGER:-PT" + mins + "M",
       "END:VALARM"
     ];
-    const alarms = [...alarm(120, ev.title + " starts in 2 hours")];
-    const mins = Math.round((start - morning) / 6e4);
+    const alarms = alarm(120, ev.title + " starts in 2 hours");
+    const mins = Math.round((start - morning) / TIME.MINUTE_MS);
     if (mins > 180) alarms.push(...alarm(mins, ev.title + " is today"));
     return [
       "BEGIN:VCALENDAR",
@@ -317,15 +323,14 @@
   }
   function gcalUrl(ev) {
     const st = new Date(ev.starts_at),
-      en = new Date(st.getTime() + 2 * 36e5);
-    const f = (d) => icsStamp(d);
+      en = new Date(st.getTime() + TIME.eventDurationHours * TIME.HOUR_MS);
     return (
       "https://calendar.google.com/calendar/render?action=TEMPLATE&text=" +
       encodeURIComponent(ev.title) +
       "&dates=" +
-      f(st) +
+      icsStamp(st) +
       "/" +
-      f(en) +
+      icsStamp(en) +
       "&location=" +
       encodeURIComponent(ev.location) +
       "&details=" +
@@ -386,8 +391,8 @@
     <form id="f" novalidate>
       ${signup ? `<label for="name">Your name</label><input id="name" autocomplete="name" required placeholder="e.g. Maria Santos">` : ""}
       <label for="email">Email</label><input id="email" type="email" autocomplete="email" required placeholder="you@example.com">
-      <label for="pw">Password ${signup ? '<span class="muted">(at least 6 characters)</span>' : ""}</label>
-      <input id="pw" type="password" autocomplete="${signup ? "new-password" : "current-password"}" required minlength="6">
+      <label for="pw">Password ${signup ? `<span class="muted">(at least ${LIMITS.passwordMin} characters)</span>` : ""}</label>
+      <input id="pw" type="password" autocomplete="${signup ? "new-password" : "current-password"}" required minlength="${LIMITS.passwordMin}">
       <div id="msg"></div>
       <div class="row" style="margin-top:16px"><button type="submit">${signup ? "Sign up" : "Log in"}</button>
       <a href="#/${signup ? "login" : "signup"}">${signup ? "Have an account? Log in" : "New here? Sign up"}</a></div>
@@ -398,17 +403,16 @@
       const name = signup ? $("#name").value.trim() : "";
       const email = $("#email").value.trim(),
         pw = $("#pw").value;
-      if (signup && !name) return showErr("Please enter your name.");
-      if (!/^\S+@\S+\.\S+$/.test(email)) return showErr("Please enter a valid email.");
-      if (pw.length < 6) return showErr("Password must be at least 6 characters.");
+      if (signup && !name) return showErr(MSG.needName);
+      if (!isEmail(email)) return showErr(MSG.badEmail);
+      if (pw.length < LIMITS.passwordMin) return showErr(MSG.passwordShort);
       const btn = e.submitter;
       btn.disabled = true;
       try {
         if (signup) {
           const r = await api.signUp(name, email, pw);
           if (r.needsConfirm) {
-            $("#msg").innerHTML =
-              `<div class="okmsg">Almost done! Check your email and click the confirmation link, then log in.</div>`;
+            flash("#msg", "ok", "Almost done! Check your email and click the confirmation link, then log in.");
             btn.disabled = false;
             return;
           }
@@ -446,16 +450,16 @@
 
   function pageNew() {
     if (!me) return go("#/login");
-    const d = new Date(Date.now() + 7 * 864e5);
+    const d = new Date(Date.now() + 7 * TIME.DAY_MS);
     d.setHours(17, 0, 0, 0);
-    const local = new Date(d - d.getTimezoneOffset() * 6e4).toISOString().slice(0, 16);
+    const local = new Date(d - d.getTimezoneOffset() * TIME.MINUTE_MS).toISOString().slice(0, 16);
     app.innerHTML = `
   <div class="card"><h1>Post a new event</h1>
   <form id="f" novalidate>
-    <label for="title">Event title</label><input id="title" required maxlength="100" placeholder="Block party, potluck, clean-up day…">
+    <label for="title">Event title</label><input id="title" required maxlength="${LIMITS.title}" placeholder="Block party, potluck, clean-up day…">
     <label for="when">Date &amp; time</label><input id="when" type="datetime-local" required value="${local}">
-    <label for="where">Where</label><input id="where" required maxlength="150" placeholder="Community garden, 12 Maple St…">
-    <label for="desc">Details <span class="muted">(optional)</span></label><textarea id="desc" maxlength="1000" placeholder="What to bring, parking, rain plan…"></textarea>
+    <label for="where">Where</label><input id="where" required maxlength="${LIMITS.location}" placeholder="Community garden, 12 Maple St…">
+    <label for="desc">Details <span class="muted">(optional)</span></label><textarea id="desc" maxlength="${LIMITS.description}" placeholder="What to bring, parking, rain plan…"></textarea>
     <div id="msg"></div>
     <div class="row" style="margin-top:16px"><button type="submit">Publish event</button><a href="#/dashboard">Cancel</a></div>
   </form></div>`;
@@ -464,7 +468,7 @@
       const title = $("#title").value.trim(),
         when = $("#when").value,
         where = $("#where").value.trim();
-      if (!title || !when || !where) return showErr("Please fill in the title, date and place.");
+      if (!title || !when || !where) return showErr(MSG.needEventFields);
       e.submitter.disabled = true;
       try {
         const ev = await api.createEvent({
@@ -481,43 +485,48 @@
     };
   }
 
-  async function pageManage(id) {
-    if (!me) return go("#/login");
-    const ev = await api.getEvent(id);
-    if (!ev || ev.owner !== me.id) {
-      app.innerHTML = `<div class="card"><h1>Event not found</h1><a href="#/dashboard">Back to my events</a></div>`;
-      return;
-    }
-    const rs = await api.rsvps(id);
-    const total = rs.reduce((a, r) => a + r.guests, 0);
-    const url = eventUrl(id);
-    const feat = api.features ? await api.features().catch(() => ({})) : {};
-    app.innerHTML = `
-  <p class="noprint"><a href="#/dashboard">← My events</a></p>
-  <div class="card"><h1>${esc(ev.title)}</h1><div class="muted">${esc(fmtDate(ev.starts_at))} · ${esc(ev.location)}</div>
-    <div class="stats"><div class="stat"><b>${total}</b>guests coming</div><div class="stat"><b>${rs.length}</b>households replied</div></div></div>
+  /* Invite card: QR code, link, copy/download/print buttons. */
+  const renderInviteCard = (url) => `
   <div class="card qrbox"><h2 style="margin-top:0">Invite neighbors</h2>
     <p class="muted">Neighbors scan this code with their phone camera to RSVP.</p>
     <div id="qr"></div><div class="linkbox" id="lnk">${esc(url)}</div>
     <div class="row noprint" style="justify-content:center">
       <button id="copy">Copy link</button><button class="ghost" id="dl">Download QR</button><button class="ghost" id="pr">Print flyer</button>
-    </div><div id="msg"></div></div>
+    </div><div id="msg"></div></div>`;
+
+  /* "Who's coming" card: one row per household reply, with a Remove button. */
+  const renderRsvpTable = (rsvps) => `
   <div class="card"><h2 style="margin-top:0">Who's coming</h2><div id="rmerr"></div>
   ${
-    rs.length
+    rsvps.length
       ? `<table><thead><tr><th>Name</th><th>Guests</th><th>Contact</th><th class="noprint"></th></tr></thead><tbody>
-    ${rs.map((r) => `<tr><td>${esc(r.name)}${r.note ? `<br><span class="muted">${esc(r.note)}</span>` : ""}</td><td><b>${r.guests}</b></td><td>${esc([r.contact, r.email].filter(Boolean).join(" · ") || "—")}</td><td class="noprint"><button class="btn danger sm" data-del="${r.id}">Remove</button></td></tr>`).join("")}
+    ${rsvps.map((r) => `<tr><td>${esc(r.name)}${r.note ? `<br><span class="muted">${esc(r.note)}</span>` : ""}</td><td><b>${r.guests}</b></td><td>${esc([r.contact, r.email].filter(Boolean).join(" · ") || "—")}</td><td class="noprint"><button class="btn danger sm" data-del="${r.id}">Remove</button></td></tr>`).join("")}
   </tbody></table>`
       : `<p class="muted">No replies yet. Share the QR code!</p>`
-  }</div>
-  <div class="noprint"><div class="card"><b>Remind your neighbors</b><p class="muted" style="margin:.3em 0 .8em">Send a ready-made reminder to your neighbors' group chat, and add the event to your own calendar with alerts.</p><div class="row"><a class="btn" id="wa" target="_blank" rel="noopener">Send on WhatsApp</a><button class="ghost" id="cpmsg">Copy message</button><button class="ghost" id="myics">📅 Add to my calendar</button></div><div id="rm2"></div></div>${feat.email ? `<div class="card"><b>Email reminders</b><p class="muted" style="margin:.3em 0 .8em">Reminders go out automatically on the event day to you and every neighbor who left an email. You can also send them now.</p><button class="ghost" id="remind">Send reminders now</button><div id="rmsg"></div></div>` : ""}<div id="delerr"></div><button class="btn danger" id="delev">Delete this event</button></div>`;
+  }</div>`;
+
+  /* Host-only cards: WhatsApp/calendar reminders, optional email reminders, delete. */
+  const renderReminderCards = (feat) =>
+    `<div class="noprint"><div class="card"><b>Remind your neighbors</b><p class="muted" style="margin:.3em 0 .8em">Send a ready-made reminder to your neighbors' group chat, and add the event to your own calendar with alerts.</p><div class="row"><a class="btn" id="wa" target="_blank" rel="noopener">Send on WhatsApp</a><button class="ghost" id="cpmsg">Copy message</button><button class="ghost" id="myics">📅 Add to my calendar</button></div><div id="rm2"></div></div>${feat.email ? `<div class="card"><b>Email reminders</b><p class="muted" style="margin:.3em 0 .8em">Reminders go out automatically on the event day to you and every neighbor who left an email. You can also send them now.</p><button class="ghost" id="remind">Send reminders now</button><div id="rmsg"></div></div>` : ""}<div id="delerr"></div><button class="btn danger" id="delev">Delete this event</button></div>`;
+
+  /* Assembles the whole manage page as HTML. */
+  const renderManage = (ev, rs, feat, url, total) => `
+  <p class="noprint"><a href="#/dashboard">← My events</a></p>
+  <div class="card"><h1>${esc(ev.title)}</h1><div class="muted">${esc(fmtDate(ev.starts_at))} · ${esc(ev.location)}</div>
+    <div class="stats"><div class="stat"><b>${total}</b>guests coming</div><div class="stat"><b>${rs.length}</b>households replied</div></div></div>
+  ${renderInviteCard(url)}
+  ${renderRsvpTable(rs)}
+  ${renderReminderCards(feat)}`;
+
+  /* Attaches QR rendering, copy/download/print, reminder and delete handlers to the manage page. */
+  function wireManage({ id, ev, total, url, feat }) {
     new QRCode($("#qr"), { text: url, width: 220, height: 220, correctLevel: QRCode.CorrectLevel.M });
     $("#copy").onclick = async () => {
       try {
         await navigator.clipboard.writeText(url);
-        $("#msg").innerHTML = `<div class="okmsg">Link copied!</div>`;
+        flash("#msg", "ok", "Link copied!");
       } catch {
-        $("#msg").innerHTML = `<div class="err">Couldn't copy; select the link above.</div>`;
+        flash("#msg", "err", "Couldn't copy; select the link above.");
       }
     };
     $("#dl").onclick = () => {
@@ -533,28 +542,29 @@
     $("#cpmsg").onclick = async () => {
       try {
         await navigator.clipboard.writeText(msgText);
-        $("#rm2").innerHTML = '<div class="okmsg">Message copied. Paste it into your group chat.</div>';
+        flash("#rm2", "ok", "Message copied. Paste it into your group chat.");
       } catch {
-        $("#rm2").innerHTML = '<div class="err">Couldn\'t copy automatically.</div>';
+        flash("#rm2", "err", "Couldn't copy automatically.");
       }
     };
     $("#myics").onclick = () => downloadIcs(ev);
-    if ($("#remind"))
+    if (feat.email)
       $("#remind").onclick = async (e) => {
         e.target.disabled = true;
         try {
           const r = await api.remind(id);
-          $("#rmsg").innerHTML =
-            `<div class="okmsg">${r.sent ? "Sent " + r.sent + " reminder" + (r.sent === 1 ? "" : "s") + "." : "Everyone has already been reminded."}</div>`;
+          flash(
+            "#rmsg",
+            "ok",
+            r.sent
+              ? "Sent " + r.sent + " reminder" + (r.sent === 1 ? "" : "s") + "."
+              : "Everyone has already been reminded."
+          );
         } catch (er) {
-          $("#rmsg").innerHTML = `<div class="err">${esc(er.message)}</div>`;
+          flash("#rmsg", "err", er.message);
         }
         e.target.disabled = false;
       };
-    const setErr = (sel, msg) => {
-      const el = $(sel);
-      if (el) el.innerHTML = `<div class="err" role="alert">${esc(msg)}</div>`;
-    };
     document.querySelectorAll("[data-del]").forEach(
       (b) =>
         (b.onclick = async () => {
@@ -563,14 +573,14 @@
           try {
             await api.deleteRsvp(b.dataset.del);
           } catch (er) {
-            setErr("#rmerr", er.message || "Couldn't remove that reply.");
+            flash("#rmerr", "err", er.message || "Couldn't remove that reply.");
             b.disabled = false;
             return;
           }
           try {
             await pageManage(id);
           } catch (er) {
-            setErr("#rmerr", er.message || "Couldn't refresh the list.");
+            flash("#rmerr", "err", er.message || "Couldn't refresh the list.");
           }
         })
     );
@@ -582,10 +592,25 @@
         await api.deleteEvent(id);
         go("#/dashboard");
       } catch (er) {
-        setErr("#delerr", er.message || "Couldn't delete the event.");
+        flash("#delerr", "err", er.message || "Couldn't delete the event.");
         btn.disabled = false;
       }
     };
+  }
+
+  async function pageManage(id) {
+    if (!me) return go("#/login");
+    const ev = await api.getEvent(id);
+    if (!ev || ev.owner !== me.id) {
+      app.innerHTML = `<div class="card"><h1>Event not found</h1><a href="#/dashboard">Back to my events</a></div>`;
+      return;
+    }
+    const rs = await api.rsvps(id);
+    const total = sumGuests(rs);
+    const url = eventUrl(id);
+    const feat = api.features ? await api.features().catch(() => ({})) : {};
+    app.innerHTML = renderManage(ev, rs, feat, url, total);
+    wireManage({ id, ev, total, url, feat });
   }
 
   async function pagePublic(id) {
@@ -603,29 +628,28 @@
     ${ev.description ? `<p>${esc(ev.description).replace(/\n/g, "<br>")}</p>` : ""}</div>
   <div class="card" id="box"><h2 style="margin-top:0">Will you join us?</h2>
   <form id="f" novalidate>
-    <label for="name">Your name</label><input id="name" required maxlength="80" autocomplete="name">
+    <label for="name">Your name</label><input id="name" required maxlength="${LIMITS.name}" autocomplete="name">
     <label for="guests">How many people are coming? <span class="muted">(including you)</span></label>
     <div class="stepper"><button type="button" class="ghost" id="minus" aria-label="Fewer">−</button>
-    <input id="guests" type="number" min="1" max="20" value="1" inputmode="numeric" required>
+    <input id="guests" type="number" min="${LIMITS.guestsMin}" max="${LIMITS.guestsMax}" value="1" inputmode="numeric" required>
     <button type="button" class="ghost" id="plus" aria-label="More">+</button></div>
-    <label for="contact">Phone or unit number <span class="muted">(optional)</span></label><input id="contact" maxlength="80">
-    ${feat.email ? `<label for="email">Email <span class="muted">(optional: we'll remind you on the day)</span></label><input id="email" type="email" autocomplete="email" maxlength="200">` : ""}
-    <label for="note">Note to host <span class="muted">(optional)</span></label><input id="note" maxlength="200" placeholder="Allergies, what you'll bring…">
+    <label for="contact">Phone or unit number <span class="muted">(optional)</span></label><input id="contact" maxlength="${LIMITS.contact}">
+    ${feat.email ? `<label for="email">Email <span class="muted">(optional: we'll remind you on the day)</span></label><input id="email" type="email" autocomplete="email" maxlength="${LIMITS.email}">` : ""}
+    <label for="note">Note to host <span class="muted">(optional)</span></label><input id="note" maxlength="${LIMITS.note}" placeholder="Allergies, what you'll bring…">
     <div id="msg"></div>
     <div style="margin-top:16px"><button type="submit">Count us in</button></div>
   </form></div>`;
     const g = $("#guests");
-    $("#minus").onclick = () => (g.value = Math.max(1, (+g.value || 1) - 1));
-    $("#plus").onclick = () => (g.value = Math.min(20, (+g.value || 0) + 1));
+    $("#minus").onclick = () => (g.value = Math.max(LIMITS.guestsMin, (+g.value || LIMITS.guestsMin) - 1));
+    $("#plus").onclick = () => (g.value = Math.min(LIMITS.guestsMax, (+g.value || 0) + 1));
     $("#f").onsubmit = async (e) => {
       e.preventDefault();
       const name = $("#name").value.trim(),
         guests = parseInt(g.value, 10);
-      if (!name) return showErr("Please tell us your name.");
-      if (!(guests >= 1 && guests <= 20)) return showErr("Number of guests must be between 1 and 20.");
+      if (!name) return showErr(MSG.needTellName);
+      if (!(guests >= LIMITS.guestsMin && guests <= LIMITS.guestsMax)) return showErr(MSG.guestsRange);
       const email = feat.email && $("#email") ? $("#email").value.trim() : "";
-      if (email && !/^\S+@\S+\.\S+$/.test(email))
-        return showErr("That email doesn't look right. Fix it or leave it blank.");
+      if (email && !isEmail(email)) return showErr("That email doesn't look right. Fix it or leave it blank.");
       e.submitter.disabled = true;
       try {
         const rsvp = { event_id: id, name, guests, contact: $("#contact").value.trim(), note: $("#note").value.trim() };

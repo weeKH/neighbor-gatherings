@@ -10,9 +10,10 @@
   "type": "commonjs",
   "scripts": {
     "start": "node --env-file-if-exists=.env server.js",
+    "test": "node --test tests/",
     "lint": "eslint .",
     "format": "prettier --write .",
-    "check": "eslint . && prettier --check ."
+    "check": "eslint . && prettier --check . && node --test tests/"
   },
   "repository": {
     "type": "git",

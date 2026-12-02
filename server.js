@@ -5,10 +5,14 @@ const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
 const { DatabaseSync } = require("node:sqlite");
+const RULES = require("./rules.js");
+const createReminders = require("./reminders.js");
+const { LIMITS, TIME, MSG, isEmail } = RULES;
 
 const PORT = process.env.PORT || 8787;
-fs.mkdirSync(path.join(__dirname, "data"), { recursive: true });
-const db = new DatabaseSync(path.join(__dirname, "data", "gatherings.db"));
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "data"); // DATA_DIR lets tests use a temporary database
+fs.mkdirSync(DATA_DIR, { recursive: true });
+const db = new DatabaseSync(path.join(DATA_DIR, "gatherings.db"));
 db.exec(`
 PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, name TEXT NOT NULL, email TEXT UNIQUE NOT NULL, salt TEXT NOT NULL, hash TEXT NOT NULL);
@@ -59,176 +63,10 @@ const clip = (v, n) =>
   String(v ?? "")
     .trim()
     .slice(0, n);
-// strict single-address check (signup + RSVP): rejects lists like "a@x.com,b@y.com"
-const isEmail = (s) =>
-  typeof s === "string" &&
-  s.length <= 200 &&
-  /^[^\s@,;<>"()[\]\\]+@[^\s@,;<>"'()[\]\\]+\.[^\s@,;<>"'()[\]\\]+$/.test(s);
-const oneLine = (s) =>
-  String(s ?? "")
-    .replace(/[\r\n]+/g, " ")
-    .trim(); // no CR/LF in email headers
 
-/* ---------------- Email reminders ---------------- */
-const MAIL = {
-  host: process.env.SMTP_HOST,
-  port: +(process.env.SMTP_PORT || 465),
-  user: process.env.SMTP_USER,
-  pass: process.env.SMTP_PASS,
-  from: process.env.MAIL_FROM || process.env.SMTP_USER,
-  site: (process.env.PUBLIC_URL || "https://weekh.github.io/neighbor-gatherings/").replace(/\/?$/, "/"),
-  hour: 0
-};
-{
-  const raw = process.env.REMINDER_HOUR;
-  if (raw !== undefined && raw !== "") {
-    const h = Number(raw);
-    if (Number.isInteger(h) && h >= 0 && h <= 23) MAIL.hour = h;
-    else console.warn(`Ignoring invalid REMINDER_HOUR "${raw}" (use a whole number 0-23); using 0.`);
-  }
-}
-const mailOn = !!(MAIL.host && MAIL.user && MAIL.pass);
-const transport = mailOn
-  ? require("nodemailer").createTransport({
-      host: MAIL.host,
-      port: MAIL.port,
-      secure: MAIL.port === 465,
-      auth: { user: MAIL.user, pass: MAIL.pass }
-    })
-  : null;
-const MAX_RECIPIENTS_PER_EVENT = 200;
-const escH = (s) =>
-  String(s ?? "").replace(
-    /[&<>"']/g,
-    (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]
-  );
-const when = (iso) =>
-  new Date(iso).toLocaleString("en-GB", {
-    weekday: "long",
-    day: "numeric",
-    month: "long",
-    hour: "numeric",
-    minute: "2-digit",
-    hour12: true
-  });
-const sameDay = (a, b) =>
-  a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
-// events currently being sent (shared by the automatic tick and the manual "remind" route)
-const busyEvents = new Set();
-
-async function sendReminder(ev, to, name, guests, isHost, total) {
-  const link = MAIL.site + "#/" + (isHost ? "manage/" : "e/") + ev.id;
-  const start = new Date(ev.starts_at);
-  const today = sameDay(start, new Date());
-  const dayStr =
-    start.toLocaleDateString("en-GB", { weekday: "long" }) +
-    ", " +
-    start.toLocaleDateString("en-GB", { day: "numeric", month: "long" });
-  const whenTxt = today ? "is today" : `is on ${dayStr}`;
-  const inviteTxt = today ? "today" : `on ${dayStr}`;
-  const lines = [
-    `Hi ${name},`,
-    "",
-    isHost
-      ? `Reminder: your event "${ev.title}" ${whenTxt}.`
-      : `Reminder: "${ev.title}" ${whenTxt}, hosted by ${ev.host_name || "your neighbor"}.`,
-    "",
-    `When: ${when(ev.starts_at)}`,
-    `Where: ${ev.location}`,
-    ...(ev.description ? ["", ev.description] : []),
-    "",
-    isHost
-      ? `Guests expected so far: ${total}.`
-      : `We've counted ${guests} ${guests === 1 ? "person" : "people"} for you.`,
-    "",
-    isHost ? `Manage your event: ${link}` : `Event page: ${link}`,
-    "",
-    "See you there!"
-  ];
-  const html = `<div style="font:16px/1.5 system-ui,sans-serif;max-width:520px"><p>Hi ${escH(name)},</p><p><b>${isHost ? `Reminder: your event ${whenTxt}` : `Reminder: you're invited ${inviteTxt}`}</b></p>
-<h2 style="margin:.2em 0">${escH(ev.title)}</h2><p>📅 ${escH(when(ev.starts_at))}<br>📍 ${escH(ev.location)}</p>${ev.description ? `<p>${escH(ev.description)}</p>` : ""}
-<p>${isHost ? `Guests expected so far: <b>${total}</b>.` : `We've counted <b>${guests}</b> ${guests === 1 ? "person" : "people"} for you.`}</p><p><a href="${escH(link)}">${isHost ? "Manage your event" : "Open the event page"}</a></p></div>`;
-  const subject = oneLine(today ? `Today: ${ev.title}` : `Reminder: ${ev.title}`);
-  await transport.sendMail({ from: MAIL.from, to, subject, text: lines.join("\n"), html });
-}
-
-// Send reminders for one event to everyone (host + RSVPs with an email) not yet reminded with this kind ('auto' | 'manual').
-// Caller must hold the event's busyEvents lock.
-async function remindEvent(ev, kind) {
-  const host = one("SELECT name,email FROM users WHERE id=?", ev.owner);
-  const rs = q("SELECT name,email,guests FROM rsvps WHERE event_id=? AND email IS NOT NULL AND email<>''", ev.id);
-  const total = one("SELECT COALESCE(SUM(guests),0) AS n FROM rsvps WHERE event_id=?", ev.id).n;
-  // re-validate stored addresses: rows saved before isEmail existed may hold comma-separated lists
-  const targets = [
-    { name: host.name, email: host.email, guests: 0, isHost: true },
-    ...rs.map((r) => ({ ...r, isHost: false }))
-  ]
-    .filter((t) =>
-      isEmail(
-        String(t.email || "")
-          .trim()
-          .toLowerCase()
-      )
-    )
-    .map((t) => ({ ...t, email: t.email.trim() }));
-  const already = one("SELECT COUNT(*) AS n FROM reminders_sent WHERE event_id=? AND kind=?", ev.id, kind).n;
-  let budget = MAX_RECIPIENTS_PER_EVENT - already;
-  const seen = new Set();
-  let sent = 0;
-  for (const t of targets) {
-    if (budget <= 0) {
-      console.error(`Reminder cap (${MAX_RECIPIENTS_PER_EVENT}) reached for event ${ev.id}`);
-      break;
-    }
-    const key = t.email.toLowerCase();
-    if (seen.has(key) || one("SELECT 1 FROM reminders_sent WHERE event_id=? AND email=? AND kind=?", ev.id, key, kind))
-      continue;
-    seen.add(key);
-    try {
-      await sendReminder(ev, t.email, t.name, t.guests, t.isHost, total);
-      run("INSERT INTO reminders_sent (event_id,email,sent_at,kind) VALUES (?,?,?,?)", ev.id, key, now(), kind);
-      sent++;
-      budget--;
-    } catch (e) {
-      console.error("Reminder failed for", t.email, e.message);
-    }
-  }
-  return sent;
-}
-
-let ticking = false;
-async function reminderTick() {
-  if (!mailOn || ticking) return;
-  ticking = true;
-  try {
-    const t = new Date(),
-      startOfDay = new Date(t.getFullYear(), t.getMonth(), t.getDate());
-    if (t < new Date(startOfDay.getTime() + MAIL.hour * 36e5)) return; // too early today
-    const endOfDay = new Date(startOfDay.getTime() + 864e5);
-    // events happening today (server local time) that haven't started yet
-    for (const ev of q(
-      "SELECT * FROM events WHERE starts_at>=? AND starts_at<?",
-      startOfDay.toISOString(),
-      endOfDay.toISOString()
-    )) {
-      if (new Date(ev.starts_at) > t && !busyEvents.has(ev.id)) {
-        busyEvents.add(ev.id);
-        try {
-          const n = await remindEvent(ev, "auto");
-          if (n) console.log(`Sent ${n} reminder(s) for "${ev.title}"`);
-        } finally {
-          busyEvents.delete(ev.id);
-        }
-      }
-    }
-  } catch (e) {
-    console.error("Reminder check failed:", e.message);
-  } finally {
-    ticking = false;
-  }
-}
-setInterval(reminderTick, 5 * 60 * 1000);
-setTimeout(reminderTick, 5000);
+/* ---------------- Email reminders (see reminders.js) ---------------- */
+const reminders = createReminders({ q, one, run, now });
+const { mailOn, busyEvents, remindEvent } = reminders;
 
 class HttpError extends Error {
   constructor(code, msg) {
@@ -249,14 +87,14 @@ function authed(req) {
     one(
       "SELECT u.id,u.name,u.email FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.created_at>?",
       t,
-      Date.now() - 30 * 864e5
+      Date.now() - TIME.sessionTtlDays * TIME.DAY_MS
     );
-  if (!row) throw new HttpError(401, "Please log in.");
+  if (!row) throw new HttpError(401, MSG.needLogin);
   return { user: row, token: t };
 }
 function ownEvent(user, id) {
   const e = one("SELECT * FROM events WHERE id=?", id);
-  if (!e || e.owner !== user.id) throw new HttpError(404, "Event not found.");
+  if (!e || e.owner !== user.id) throw new HttpError(404, MSG.eventNotFound);
   return e;
 }
 
@@ -307,7 +145,7 @@ setInterval(() => {
   const t = Date.now();
   for (const [k, arr] of hits) if (arr.every((x) => t - x >= HIT_WINDOW)) hits.delete(k);
   for (const k of [...failedLogins.keys()]) recentFails(k);
-  run("DELETE FROM sessions WHERE created_at<?", t - 30 * 864e5); // expired sessions
+  run("DELETE FROM sessions WHERE created_at<?", t - TIME.sessionTtlDays * TIME.DAY_MS); // expired sessions
 }, 60 * 1000).unref();
 
 const routes = [
@@ -316,16 +154,15 @@ const routes = [
     /^\/api\/signup$/,
     (req, b) => {
       limit(req, 20);
-      const name = clip(b.name, 80),
+      const name = clip(b.name, LIMITS.name),
         email = String(b.email ?? "")
           .trim()
           .toLowerCase(),
         pw = String(b.password || "");
-      if (!name) throw new HttpError(400, "Please enter your name.");
-      if (!isEmail(email)) throw new HttpError(400, "Please enter a valid email.");
-      if (pw.length < 6) throw new HttpError(400, "Password must be at least 6 characters.");
-      if (one("SELECT 1 FROM users WHERE email=?", email))
-        throw new HttpError(409, "That email is already registered.");
+      if (!name) throw new HttpError(400, MSG.needName);
+      if (!isEmail(email)) throw new HttpError(400, MSG.badEmail);
+      if (pw.length < LIMITS.passwordMin) throw new HttpError(400, MSG.passwordShort);
+      if (one("SELECT 1 FROM users WHERE email=?", email)) throw new HttpError(409, MSG.emailTaken);
       const id = uid(),
         salt = crypto.randomBytes(16).toString("hex");
       run("INSERT INTO users VALUES (?,?,?,?,?)", id, name, email, salt, hashPw(pw, salt));
@@ -337,7 +174,7 @@ const routes = [
     /^\/api\/login$/,
     (req, b) => {
       limit(req, 20);
-      const em = clip(b.email, 200).toLowerCase();
+      const em = clip(b.email, LIMITS.email).toLowerCase();
       const fk = em + "|" + clientIp(req);
       if (recentFails(fk).length >= LOGIN_MAX_FAILS)
         throw new HttpError(429, "Too many failed attempts for this account. Please wait 15 minutes.");
@@ -350,7 +187,7 @@ const routes = [
         );
       if (!ok) {
         failedLogins.set(fk, [...recentFails(fk), Date.now()]);
-        throw new HttpError(401, "Invalid email or password.");
+        throw new HttpError(401, MSG.badLogin);
       }
       failedLogins.delete(fk);
       return { token: newSession(u.id), user: { id: u.id, name: u.name, email: u.email } };
@@ -376,19 +213,19 @@ const routes = [
       const recent = one(
         "SELECT COUNT(*) AS n FROM events WHERE owner=? AND created_at>?",
         user.id,
-        new Date(Date.now() - 864e5).toISOString()
+        new Date(Date.now() - TIME.DAY_MS).toISOString()
       ).n;
       if (recent >= 10) throw new HttpError(429, "You can create up to 10 events per day. Please try again tomorrow.");
-      const title = clip(b.title, 100),
-        loc = clip(b.location, 150),
+      const title = clip(b.title, LIMITS.title),
+        loc = clip(b.location, LIMITS.location),
         starts = new Date(b.starts_at);
-      if (!title || !loc || isNaN(starts)) throw new HttpError(400, "Please fill in the title, date and place.");
+      if (!title || !loc || isNaN(starts)) throw new HttpError(400, MSG.needEventFields);
       const e = {
         id: uid(),
         owner: user.id,
         host_name: user.name,
         title,
-        description: clip(b.description, 1000),
+        description: clip(b.description, LIMITS.description),
         location: loc,
         starts_at: starts.toISOString(),
         created_at: now()
@@ -447,7 +284,7 @@ const routes = [
     async (req, b, m) => {
       const ev = ownEvent(authed(req).user, m[1]);
       if (!mailOn) throw new HttpError(503, "Email isn't set up on the server yet (see README).");
-      if (new Date(ev.starts_at) < new Date(Date.now() - 36e5))
+      if (new Date(ev.starts_at) < new Date(Date.now() - TIME.HOUR_MS))
         throw new HttpError(400, "This event has already happened.");
       if (busyEvents.has(ev.id)) throw new HttpError(409, "Reminders are already being sent for this event.");
       busyEvents.add(ev.id);
@@ -463,23 +300,23 @@ const routes = [
     /^\/api\/events\/([\w-]+)\/rsvps$/,
     (req, b, m) => {
       limit(req, 30);
-      if (!one("SELECT 1 FROM events WHERE id=?", m[1])) throw new HttpError(404, "Event not found.");
-      const name = clip(b.name, 80),
+      if (!one("SELECT 1 FROM events WHERE id=?", m[1])) throw new HttpError(404, MSG.eventNotFound);
+      const name = clip(b.name, LIMITS.name),
         guests = parseInt(b.guests, 10);
-      if (!name) throw new HttpError(400, "Please tell us your name.");
-      if (!(guests >= 1 && guests <= 20)) throw new HttpError(400, "Number of guests must be between 1 and 20.");
+      if (!name) throw new HttpError(400, MSG.needTellName);
+      if (!(guests >= LIMITS.guestsMin && guests <= LIMITS.guestsMax)) throw new HttpError(400, MSG.guestsRange);
       const email = String(b.email ?? "")
         .trim()
         .toLowerCase();
-      if (email && !isEmail(email)) throw new HttpError(400, "Please enter a valid email address.");
+      if (email && !isEmail(email)) throw new HttpError(400, MSG.badEmailAddress);
       run(
         "INSERT INTO rsvps (id,event_id,name,guests,contact,note,created_at,email) VALUES (?,?,?,?,?,?,?,?)",
         uid(),
         m[1],
         name,
         guests,
-        clip(b.contact, 80),
-        clip(b.note, 200),
+        clip(b.contact, LIMITS.contact),
+        clip(b.note, LIMITS.note),
         now(),
         email
       );
@@ -503,7 +340,13 @@ const routes = [
   ]
 ];
 
-const STATIC = { "/": "index.html", "/index.html": "index.html", "/app.js": "app.js", "/style.css": "style.css" };
+const STATIC = {
+  "/": "index.html",
+  "/index.html": "index.html",
+  "/app.js": "app.js",
+  "/rules.js": "rules.js",
+  "/style.css": "style.css"
+};
 const TYPES = {
   ".html": "text/html; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
@@ -577,14 +420,15 @@ const server = http.createServer((req, res) => {
     .on("error", () => res.destroy())
     .pipe(res);
 });
+reminders.start();
 // local only: the Cloudflare tunnel connects from this machine, nobody else can reach the server directly
 server.listen(PORT, "127.0.0.1", () => {
   console.log(
     mailOn
-      ? `Email reminders ON (sent at ${MAIL.hour}:00 on event day)`
+      ? `Email reminders ON (sent at ${reminders.hour}:00 on event day)`
       : "Email reminders OFF (no SMTP settings in .env)"
   );
   console.log(
-    `Neighbor Gatherings running at http://127.0.0.1:${PORT}\nDatabase file: ${path.join(__dirname, "data", "gatherings.db")}`
+    `Neighbor Gatherings running at http://127.0.0.1:${PORT}\nDatabase file: ${path.join(DATA_DIR, "gatherings.db")}`
   );
 });

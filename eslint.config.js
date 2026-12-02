@@ -13,7 +13,7 @@ module.exports = [
   },
   js.configs.recommended,
   {
-    files: ["server.js", "eslint.config.js"],
+    files: ["server.js", "reminders.js", "eslint.config.js", "tests/**/*.js"],
     languageOptions: {
       ecmaVersion: "latest",
       sourceType: "commonjs",
@@ -31,6 +31,15 @@ module.exports = [
         QRCode: "readonly",
         supabase: "readonly"
       }
+    },
+    rules: sharedRules
+  },
+  {
+    files: ["rules.js"],
+    languageOptions: {
+      ecmaVersion: "latest",
+      sourceType: "script",
+      globals: { ...globals.browser, ...globals.node }
     },
     rules: sharedRules
   }
