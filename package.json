@@ -1,11 +1,18 @@
 {
   "name": "project3",
   "version": "1.0.0",
+  "private": true,
   "description": "Post neighborhood events, share a QR code, and neighbors RSVP with how many guests are coming. Static site (no build step) hosted on GitHub Pages, with [Supabase](https://supabase.com) (free tier) as the database and login.",
-  "main": "app.js",
+  "main": "server.js",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "type": "commonjs",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
-    "start": "node server.js"
+    "start": "node --env-file-if-exists=.env server.js",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "check": "eslint . && prettier --check ."
   },
   "repository": {
     "type": "git",
@@ -14,12 +21,17 @@
   "keywords": [],
   "author": "",
   "license": "ISC",
-  "type": "commonjs",
   "bugs": {
     "url": "https://github.com/weeKH/neighbor-gatherings/issues"
   },
   "homepage": "https://github.com/weeKH/neighbor-gatherings#readme",
   "dependencies": {
     "nodemailer": "^10.6.2"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.16.0",
+    "globals": "^17.15.0",
+    "prettier": "^3.10.1"
   }
 }
