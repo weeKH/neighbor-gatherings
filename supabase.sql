@@ -37,3 +37,6 @@ create policy "owner reads rsvps" on public.rsvps for select to authenticated
   using (exists (select 1 from public.events e where e.id = event_id and e.owner = auth.uid()));
 create policy "owner deletes rsvps" on public.rsvps for delete to authenticated
   using (exists (select 1 from public.events e where e.id = event_id and e.owner = auth.uid()));
+
+-- Added with email reminders (safe to re-run):
+alter table public.rsvps add column if not exists email text check (char_length(email) <= 200);

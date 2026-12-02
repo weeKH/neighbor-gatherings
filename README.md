@@ -8,6 +8,13 @@ No accounts needed. Requires [Node.js 22+](https://nodejs.org).
 2. To let neighbors reach it from their phones, install a free tunnel (`winget install Cloudflare.cloudflared`); `start.cmd` then prints a public `https://...trycloudflare.com` address. Open the app **from that address** when creating events so the QR codes point to it.
 3. Neighbors can only RSVP while your PC is on and `start.cmd` is running. The free tunnel address changes each time you restart it, so old QR codes stop working after a restart.
 
+### Email reminders (Option A only)
+On the day of the event, the host and every neighbor who left an email get a reminder. The server checks every 5 minutes, sends once per person, and also reminds neighbors who RSVP later that day. The host can also press **Send reminders now** on the event page.
+1. Copy `.env.example` to `.env` and fill in the SMTP settings (Gmail: turn on 2-step verification, then create an App Password). `.env` stays on your PC and is git-ignored.
+2. Run `npm install` once, then restart `start.cmd`.
+3. `REMINDER_HOUR` is the hour of the event day (your PC's clock) when reminders go out: `0` is midnight, `12` is noon.
+Your PC must be on at that time. No email provider sends mail without a login, so this uses an account you already have; messages come from that address.
+
 ## Option B: free cloud database (Supabase), always on
 
 1. Create a free project at supabase.com.

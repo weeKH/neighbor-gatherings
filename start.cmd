@@ -1,7 +1,7 @@
 @echo off
 cd /d "%~dp0"
 echo Starting Neighbor Gatherings... (close this window to stop)
-start "Neighbor Gatherings server" /min node server.js
+start "Neighbor Gatherings server" /min node --env-file-if-exists=.env server.js
 timeout /t 2 >nul
 where cloudflared >nul 2>nul
 if errorlevel 1 (

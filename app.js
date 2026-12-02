@@ -122,6 +122,7 @@ function makeRestApi() {
     getEvent: (id) => call("GET", "/events/" + id),
     rsvps: (id) => call("GET", "/events/" + id + "/rsvps"),
     addRsvp: (r) => call("POST", "/events/" + r.event_id + "/rsvps", r),
+    remind: (id) => call("POST", "/events/" + id + "/remind"),
     deleteEvent: (id) => call("DELETE", "/events/" + id),
     deleteRsvp: (id) => call("DELETE", "/rsvps/" + id)
   };
@@ -257,9 +258,9 @@ async function pageManage(id) {
     </div><div id="msg"></div></div>
   <div class="card"><h2 style="margin-top:0">Who's coming</h2>
   ${rs.length ? `<table><thead><tr><th>Name</th><th>Guests</th><th>Contact</th><th class="noprint"></th></tr></thead><tbody>
-    ${rs.map((r) => `<tr><td>${esc(r.name)}${r.note ? `<br><span class="muted">${esc(r.note)}</span>` : ""}</td><td><b>${r.guests}</b></td><td>${esc(r.contact || "—")}</td><td class="noprint"><button class="btn danger sm" data-del="${r.id}">Remove</button></td></tr>`).join("")}
+    ${rs.map((r) => `<tr><td>${esc(r.name)}${r.note ? `<br><span class="muted">${esc(r.note)}</span>` : ""}</td><td><b>${r.guests}</b></td><td>${esc([r.contact, r.email].filter(Boolean).join(" · ") || "—")}</td><td class="noprint"><button class="btn danger sm" data-del="${r.id}">Remove</button></td></tr>`).join("")}
   </tbody></table>` : `<p class="muted">No replies yet. Share the QR code!</p>`}</div>
-  <div class="noprint"><button class="btn danger" id="delev">Delete this event</button></div>`;
+  <div class="noprint">${api.remind ? `<div class="card"><b>Email reminders</b><p class="muted" style="margin:.3em 0 .8em">Reminders go out automatically on the event day to you and every neighbor who left an email. You can also send them now.</p><button class="ghost" id="remind">Send reminders now</button><div id="rmsg"></div></div>` : ""}<button class="btn danger" id="delev">Delete this event</button></div>`;
   new QRCode($("#qr"), { text: url, width: 220, height: 220, correctLevel: QRCode.CorrectLevel.M });
   $("#copy").onclick = async () => { try { await navigator.clipboard.writeText(url); $("#msg").innerHTML = `<div class="okmsg">Link copied!</div>`; } catch { $("#msg").innerHTML = `<div class="err">Couldn't copy; select the link above.</div>`; } };
   $("#dl").onclick = () => {
@@ -267,6 +268,12 @@ async function pageManage(id) {
     a.href = c ? c.toDataURL("image/png") : $("#qr img").src; a.download = "event-qr.png"; a.click();
   };
   $("#pr").onclick = () => window.print();
+  if ($("#remind")) $("#remind").onclick = async (e) => {
+    e.target.disabled = true;
+    try { const r = await api.remind(id); $("#rmsg").innerHTML = `<div class="okmsg">${r.sent ? "Sent " + r.sent + " reminder" + (r.sent === 1 ? "" : "s") + "." : "Everyone has already been reminded."}</div>`; }
+    catch (er) { $("#rmsg").innerHTML = `<div class="err">${esc(er.message)}</div>`; }
+    e.target.disabled = false;
+  };
   document.querySelectorAll("[data-del]").forEach((b) => (b.onclick = async () => { if (confirm("Remove this reply?")) { await api.deleteRsvp(b.dataset.del); pageManage(id); } }));
   $("#delev").onclick = async () => { if (confirm("Delete this event and all replies?")) { await api.deleteEvent(id); go("#/dashboard"); } };
 }
@@ -288,6 +295,7 @@ async function pagePublic(id) {
     <input id="guests" type="number" min="1" max="20" value="1" inputmode="numeric" required>
     <button type="button" class="ghost" id="plus" aria-label="More">+</button></div>
     <label for="contact">Phone or unit number <span class="muted">(optional)</span></label><input id="contact" maxlength="80">
+    <label for="email">Email <span class="muted">(optional: we'll remind you on the day)</span></label><input id="email" type="email" autocomplete="email" maxlength="200">
     <label for="note">Note to host <span class="muted">(optional)</span></label><input id="note" maxlength="200" placeholder="Allergies, what you'll bring…">
     <div id="msg"></div>
     <div style="margin-top:16px"><button type="submit">Count us in</button></div>
@@ -300,11 +308,13 @@ async function pagePublic(id) {
     const name = $("#name").value.trim(), guests = parseInt(g.value, 10);
     if (!name) return showErr("Please tell us your name.");
     if (!(guests >= 1 && guests <= 20)) return showErr("Number of guests must be between 1 and 20.");
+    const email = $("#email").value.trim();
+    if (email && !/^S+@S+.S+$/.test(email)) return showErr("That email doesn't look right. Fix it or leave it blank.");
     e.submitter.disabled = true;
     try {
-      await api.addRsvp({ event_id: id, name, guests, contact: $("#contact").value.trim(), note: $("#note").value.trim() });
+      await api.addRsvp({ event_id: id, name, guests, contact: $("#contact").value.trim(), email, note: $("#note").value.trim() });
       $("#box").innerHTML = `<div class="big">🎉</div><h1 style="text-align:center">You're in, ${esc(name)}!</h1>
-        <p style="text-align:center" class="muted">We've counted ${guests} ${guests === 1 ? "person" : "people"} for <b>${esc(ev.title)}</b>. See you there!</p>`;
+        <p style="text-align:center" class="muted">We've counted ${guests} ${guests === 1 ? "person" : "people"} for <b>${esc(ev.title)}</b>. See you there!${email ? " We'll email you a reminder on the day." : ""}</p>`;
     } catch (er) { showErr(er.message); e.submitter.disabled = false; }
   };
 }
