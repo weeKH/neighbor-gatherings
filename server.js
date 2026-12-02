@@ -132,7 +132,7 @@ const server = http.createServer((req, res) => {
         let b = {}; if (body) { try { b = JSON.parse(body); } catch { throw new HttpError(400, "Bad request."); } }
         for (const [method, re, fn] of routes) {
           const m = url.pathname.match(re);
-          if (m && req.method === method) return send(200, fn(req, b, m) ?? {});
+          if (m && req.method === method) { const out = fn(req, b, m); return send(200, out === undefined ? {} : out); }
         }
         throw new HttpError(404, "Not found.");
       } catch (e) {
